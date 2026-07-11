@@ -1,0 +1,1 @@
+cmd_/home/megumi/linux/rk3568/imx_subdev/Module.symvers := sed 's/\.ko$$/\.o/' /home/megumi/linux/rk3568/imx_subdev/modules.order | scripts/mod/modpost     -o /home/megumi/linux/rk3568/imx_subdev/Module.symvers -e -i Module.symvers   -T -
