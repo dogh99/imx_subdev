@@ -15,17 +15,10 @@
 #include <media/v4l2-ctrls.h>
 
 #define IMX415_REG_END 0xffff
-#define IMX415_XVCLK_FREQ 37125000 //电源频率
+#define IMX415_XVCLK_FREQ 37125000 //外部输入时钟频率
+#define IMX415_REG_INCKSEL4          0x311a
+#define IMX415_INCKSEL4_RESET_VALUE  0xe0
 
-
-static const char* const imx415_supply_names[] = {   //电源定义
-    "dvdd",   /* 数字核心电源 */
-    "dovdd",  /* 数字 I/O 电源 */
-    "avdd",   /* 模拟电源 */
-
-};
-
-#define IMX415_NUM_SUPPLIES ARRAY_SIZE(imx415_supply_names)
 
 struct my_imx415{
     struct device* device;
@@ -40,7 +33,7 @@ struct my_imx415{
     struct gpio_desc* reset_gpio; //imx415硬件复位
     struct gpio_desc* power_gpio;
     
-    struct regulator_bulk_data supplies[IMX415_NUM_SUPPLIES]; //电源配置项
+   const struct imx415_mode* curr_mode;
 
     struct mutex mutex;
 
@@ -61,6 +54,164 @@ static const struct imx415_reg imx415_test_regs[] = {
 };
 */
 
+//模式结构体
+struct imx415_mode {
+    u32 width; //图像尺寸
+    u32 height;
+    u32 bus_fmt; //media bus格式
+
+    struct v4l2_fract max_fps;   //最大帧率
+
+    u32 hts_def;   //一行总共占用的像素时钟周期数
+    u32 vts_def;   //一帧总共占用的行周期数
+
+    const struct imx415_reg* reg_list;  //该模式对应的寄存器表
+};
+
+//定义一个模式
+struct imx415_mode imx415_modes[] = {
+    {
+        .width = 3864,
+        .height = 2192,
+
+        /*
+         * Bayer顺序后面还需要结合实际画面确认。
+         * 先沿用Rockchip BSP模式。
+         */
+        .bus_fmt = MEDIA_BUS_FMT_SGBRG10_1X10,
+
+        .max_fps = {
+            .numerator = 10000,
+            .denominator = 300000,
+        },
+
+        /*
+         * HTS/VTS之后从官方模式表确认。
+         * 当前格式协商阶段暂时可以不使用。
+         */
+        .hts_def =  0x044c * 4 * 2,  /* 8800 */
+        .vts_def = 0x08ca,          /* 2250 */
+
+        .reg_list = NULL,
+    },
+
+}; 
+
+static int imx415_enum_mbus_code( //枚举media bus格式
+                                struct v4l2_subdev* sd,
+                                struct v4l2_subdev_pad_config* cfg,
+                                struct v4l2_subdev_mbus_code_enum* code)
+{
+    if (code->pad != 0)
+        return -EINVAL;
+
+    if (code->index != 0)
+        return -EINVAL;
+
+    code->code = imx415_modes[0].bus_fmt;
+    return 0;
+}
+
+
+
+static int imx415_enum_frame_size( //枚举分辨率
+    struct v4l2_subdev *sd,
+    struct v4l2_subdev_pad_config *cfg,
+    struct v4l2_subdev_frame_size_enum *fse)
+{
+    const struct imx415_mode *mode;
+
+    if (fse->pad != 0)
+        return -EINVAL;
+    if (fse->index >= ARRAY_SIZE(imx415_modes))
+        return -EINVAL;
+
+    mode = &imx415_modes[fse->index];
+
+    if (fse->code != mode->bus_fmt)
+        return -EINVAL;
+
+    fse->min_width = mode->width;
+    fse->max_width = mode->width;
+    fse->min_height = mode->height;
+    fse->max_height = mode->height;
+
+    return 0;
+}
+
+
+static int imx415_get_fmt( //获取格式
+    struct v4l2_subdev *sd,
+    struct v4l2_subdev_pad_config *cfg,
+    struct v4l2_subdev_format *fmt)
+{
+    struct my_imx415 *imx415;
+    const struct imx415_mode *mode;
+
+    if (fmt->pad != 0)
+        return -EINVAL;
+
+    imx415 = container_of(sd,
+                          struct my_imx415,
+                          sd);
+
+    mutex_lock(&imx415->mutex);
+
+    mode = imx415->curr_mode;
+
+    fmt->format.width = mode->width;
+    fmt->format.height = mode->height;
+    fmt->format.code = mode->bus_fmt;
+    fmt->format.field = V4L2_FIELD_NONE;
+    fmt->format.colorspace =
+        V4L2_COLORSPACE_RAW;
+
+    mutex_unlock(&imx415->mutex);
+
+    return 0;
+}
+
+static int imx415_set_fmt( //设置格式
+    struct v4l2_subdev *sd,
+    struct v4l2_subdev_pad_config *cfg,
+    struct v4l2_subdev_format *fmt)
+{
+    struct my_imx415 *imx415;
+    const struct imx415_mode *mode;
+
+    if (fmt->pad != 0)
+        return -EINVAL;
+
+    imx415 = container_of(sd,
+                          struct my_imx415,
+                          sd);
+
+    mode = &imx415_modes[0];
+
+    mutex_lock(&imx415->mutex);
+
+    fmt->format.width = mode->width;
+    fmt->format.height = mode->height;
+    fmt->format.code = mode->bus_fmt;
+    fmt->format.field = V4L2_FIELD_NONE;
+    fmt->format.colorspace =
+        V4L2_COLORSPACE_RAW;
+
+    if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
+        imx415->curr_mode = mode;
+
+    mutex_unlock(&imx415->mutex);
+
+    return 0;
+}
+
+
+static const struct v4l2_subdev_pad_ops imx415_pad_ops = {
+    .enum_mbus_code = imx415_enum_mbus_code,
+    .enum_frame_size = imx415_enum_frame_size,
+    .get_fmt = imx415_get_fmt,
+    .set_fmt = imx415_set_fmt,
+};
 
 static int __maybe_unused imx415_reg_write(struct i2c_client* client, u16 reg, u8 value)
 {
@@ -97,7 +248,7 @@ static int __maybe_unused imx415_reg_write(struct i2c_client* client, u16 reg, u
 }
 
 
-static int __maybe_unused imx415_reg_read(struct i2c_client* client, u16 reg, u8* value)
+static int imx415_reg_read(struct i2c_client* client, u16 reg, u8* value)
 {
     struct i2c_msg messages[2];
     u8 reg_buffer[2];
@@ -168,7 +319,7 @@ static int __maybe_unused imx415_reg_array_write(struct i2c_client* client, stru
 
 
 static const struct v4l2_subdev_ops imx415_subdev_ops = {
-
+    .pad = &imx415_pad_ops, //pad,
 };
 
 
@@ -218,18 +369,6 @@ static int imx415_get_hw_resource(struct my_imx415* imx415)
         return ret;
     }
 
-    for (int i = 0; i < IMX415_NUM_SUPPLIES; i++)
-    {
-        imx415->supplies[i].supply = imx415_supply_names[i];
-    }
-
-    ret = devm_regulator_bulk_get(device, IMX415_NUM_SUPPLIES, imx415->supplies);//把设备树里面的电源节点填写到数组里面
-    if (ret) {
-        dev_err(device,
-                "failed to get regulators: %d\n",
-                ret);
-        return ret;
-    }
 
 
     return 0;
@@ -240,13 +379,7 @@ static int imx415_power_on(struct my_imx415 *imx415) //上电函数
     struct device* device = imx415->device;
     int ret;
 
-    ret = regulator_bulk_enable(IMX415_NUM_SUPPLIES, imx415->supplies); //打开三路电源
-    if (ret) {
-        dev_err(device,
-                "failed to enable regulators: %d\n",
-                ret);
-        return ret;
-    }
+
 
     if (imx415->power_gpio)
     {
@@ -293,15 +426,13 @@ err_assert_reset:
     if (imx415->power_gpio)
         gpiod_set_value_cansleep(imx415->power_gpio, 0);
 
-    regulator_bulk_disable(IMX415_NUM_SUPPLIES,
-                           imx415->supplies);
 
     return ret;
 
 }
 
 
-static int imx415_power_off(struct my_imx415 *imx415) //下电函数
+static void imx415_power_off(struct my_imx415 *imx415) //下电函数
 {
     if (imx415->reset_gpio)
         gpiod_set_value_cansleep(imx415->reset_gpio, 1);
@@ -310,9 +441,39 @@ static int imx415_power_off(struct my_imx415 *imx415) //下电函数
     if (imx415->power_gpio)
         gpiod_set_value_cansleep(imx415->power_gpio, 0);
 
-    regulator_bulk_disable(IMX415_NUM_SUPPLIES,
-                           imx415->supplies);
 
+
+}
+
+static int imx415_check_sensor_communication(struct my_imx415 *imx415)
+{
+    struct device *dev = imx415->device;
+    u8 value = 0;
+    int ret;
+
+    ret = imx415_reg_read(imx415->client,
+                          IMX415_REG_INCKSEL4,
+                          &value);
+    if (ret) {
+        dev_err(dev,
+                "failed to communicate with sensor: %d\n",
+                ret);
+        return ret;
+    }
+
+    dev_info(dev,
+             "INCKSEL4 register: 0x%02x\n",
+             value);
+
+    /*
+     * 0xe0是复位初始值，但它不是芯片ID。
+     * Bootloader或其他代码可能已经修改过该寄存器，
+     * 因此不建议仅凭不相等就认定设备不存在。
+     */
+    if (value != IMX415_INCKSEL4_RESET_VALUE)
+        dev_warn(dev,
+                 "unexpected INCKSEL4 reset value: 0x%02x\n",
+                 value);
 
     return 0;
 }
@@ -320,8 +481,18 @@ static int imx415_power_off(struct my_imx415 *imx415) //下电函数
 
 
 
-
 static int imx415_probe(struct i2c_client* client) {
+/*保存client/device
+    ↓
+获取时钟和GPIO
+    ↓
+初始化mutex
+    ↓
+传感器上电
+    ↓
+读取0x311a验证通信
+    ↓
+初始化并注册V4L2 subdev*/
 
     struct my_imx415* imx415;
     int ret;
@@ -333,6 +504,8 @@ static int imx415_probe(struct i2c_client* client) {
 
     imx415->client = client;
     imx415->device = &client->dev;
+    imx415->curr_mode = &imx415_modes[0];
+
 
     ret = imx415_get_hw_resource(imx415);
     if (ret)
@@ -346,6 +519,13 @@ static int imx415_probe(struct i2c_client* client) {
     ret = imx415_power_on(imx415);
     if (ret)
         goto err_destroy_mutex;
+
+
+    ret = imx415_check_sensor_communication(imx415);
+    if (ret)
+    {
+        return ret;
+    }
 
     v4l2_i2c_subdev_init(&imx415->sd, client, &imx415_subdev_ops);
 
@@ -372,16 +552,7 @@ static int imx415_probe(struct i2c_client* client) {
     }
     
 
-
-
-
-
-
-    
     dev_info(&client->dev, "IMX415 probe success\n");
-
-    
-
 
 
     return 0;
