@@ -23,6 +23,20 @@
 #define IMX415_MODE_STANDBY     0x01
 #define IMX415_MODE_STREAMING   0x00
 
+#define IMX415_NUM_DATA_LANES    4   //四条数据lane
+#define IMX415_BITS_PER_SAMPLE   10     //每个像素10bit RAW10
+#define IMX415_LINK_FREQ         446000000LL  //表示MIPI DPHY的链路频率
+
+//定义每秒可以传输多少个像素
+#define IMX415_PIXEL_RATE        \
+    (IMX415_LINK_FREQ * 2 * IMX415_NUM_DATA_LANES /    \
+    IMX415_BITS_PER_SAMPLE)
+//对于 MIPI D-PHY，数据在时钟的上升沿和下降沿都会传输，也就是 DDR，因此要乘2
+
+
+static const s64 imx415_link_freq_menu[] = {
+    IMX415_LINK_FREQ,
+};
 
 struct my_imx415{
     struct device* device;
@@ -31,6 +45,10 @@ struct my_imx415{
     //V4l2 subdev
     struct v4l2_subdev sd;
     struct media_pad pad; //负责描述每个模块有什么输入与输出
+
+    struct v4l2_ctrl_handler ctrl_handler;  //控制项
+    struct v4l2_ctrl *link_freq;          //链路频率
+    struct v4l2_ctrl *pixel_rate;         //像素速率
 
     //硬件资源
     struct clk* xvclk;   //外部输入时钟
@@ -49,6 +67,43 @@ struct imx415_reg {    //寄存器表中的一项
     u8 value;
 };
 
+
+
+static int imx415_init_controls(struct my_imx415* imx415)
+{
+    struct v4l2_ctrl_handler* ctrl = &imx415->ctrl_handler;
+    int ret;
+
+    ret = v4l2_ctrl_handler_init(ctrl, 2);
+    if (ret)
+    {
+        return ret;
+    }
+
+    ctrl->lock = &imx415->mutex;
+
+    imx415->link_freq = v4l2_ctrl_new_int_menu(ctrl, NULL, 
+                                               V4L2_CID_LINK_FREQ, ARRAY_SIZE(imx415_link_freq_menu)-1, 
+                                               0, imx415_link_freq_menu);
+    
+
+    imx415->pixel_rate = v4l2_ctrl_new_std(ctrl, NULL,
+                                           V4L2_CID_PIXEL_RATE,
+                                           IMX415_PIXEL_RATE,
+                                           IMX415_PIXEL_RATE,
+                                           1,
+                                           IMX415_PIXEL_RATE);    
+
+    if (ctrl->error) {
+        ret = ctrl->error;
+        v4l2_ctrl_handler_free(ctrl);
+        return ret;
+    }
+
+    imx415->sd.ctrl_handler = ctrl;
+
+    return 0;
+}
 
 /*
 真实寄存器表可以这样表达：
@@ -768,6 +823,12 @@ static int imx415_probe(struct i2c_client* client) {
     }
 
     v4l2_i2c_subdev_init(&imx415->sd, client, &imx415_subdev_ops);
+    ret = imx415_init_controls(imx415);
+        if (ret) {
+            dev_err(&client->dev,
+            "failed to initialize controls: %d\n", ret);
+    goto err_power_off;
+}
 
     imx415->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
     imx415->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR; //标注实体是一个摄像头图像传感器
@@ -779,7 +840,7 @@ static int imx415_probe(struct i2c_client* client) {
     if (ret)
     {
         dev_err(&client->dev, "failed to init meida pad%d\n", ret);
-        goto err_power_off;
+        goto err_free_ctrl_handler;
     }
 
     ret = v4l2_async_register_subdev_sensor_common(&imx415->sd); //异步注册
@@ -806,6 +867,9 @@ static int imx415_probe(struct i2c_client* client) {
 err_cleanup_entity:
     media_entity_cleanup(&imx415->sd.entity);
 
+err_free_ctrl_handler:
+    v4l2_ctrl_handler_free(&imx415->ctrl_handler);
+
 err_power_off:
     imx415_power_off(imx415);
 
@@ -824,6 +888,7 @@ static int imx415_remove(struct i2c_client* client) {
 
     v4l2_async_unregister_subdev(sd);
     media_entity_cleanup(&imx415->sd.entity);
+    v4l2_ctrl_handler_free(&imx415->ctrl_handler);
     imx415_power_off(imx415);
 
     mutex_destroy(&imx415->mutex);
