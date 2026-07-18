@@ -18,6 +18,10 @@
 #define IMX415_XVCLK_FREQ 37125000 //外部输入时钟频率
 #define IMX415_REG_INCKSEL4          0x311a
 #define IMX415_INCKSEL4_RESET_VALUE  0xe0
+#define IMX415_REG_MODE_SELECT  0x3000
+
+#define IMX415_MODE_STANDBY     0x01
+#define IMX415_MODE_STREAMING   0x00
 
 
 struct my_imx415{
@@ -33,7 +37,8 @@ struct my_imx415{
     struct gpio_desc* reset_gpio; //imx415硬件复位
     struct gpio_desc* power_gpio;
     
-   const struct imx415_mode* curr_mode;
+    const struct imx415_mode* curr_mode;
+    bool streaming;  //记录开流状态用
 
     struct mutex mutex;
 
@@ -54,6 +59,130 @@ static const struct imx415_reg imx415_test_regs[] = {
 };
 */
 
+static __maybe_unused const struct imx415_reg imx415_global_10bit_3864x2192_regs[] = {
+	{0x3002, 0x00},
+	{0x3008, 0x7F},
+	{0x300A, 0x5B},
+	{0x3031, 0x00},
+	{0x3032, 0x00},
+	{0x30C1, 0x00},
+	{0x30D9, 0x06},
+	{0x3116, 0x24},
+	{0x311E, 0x24},
+	{0x32D4, 0x21},
+	{0x32EC, 0xA1},
+	{0x3452, 0x7F},
+	{0x3453, 0x03},
+	{0x358A, 0x04},
+	{0x35A1, 0x02},
+	{0x36BC, 0x0C},
+	{0x36CC, 0x53},
+	{0x36CD, 0x00},
+	{0x36CE, 0x3C},
+	{0x36D0, 0x8C},
+	{0x36D1, 0x00},
+	{0x36D2, 0x71},
+	{0x36D4, 0x3C},
+	{0x36D6, 0x53},
+	{0x36D7, 0x00},
+	{0x36D8, 0x71},
+	{0x36DA, 0x8C},
+	{0x36DB, 0x00},
+	{0x3701, 0x00},
+	{0x3724, 0x02},
+	{0x3726, 0x02},
+	{0x3732, 0x02},
+	{0x3734, 0x03},
+	{0x3736, 0x03},
+	{0x3742, 0x03},
+	{0x3862, 0xE0},
+	{0x38CC, 0x30},
+	{0x38CD, 0x2F},
+	{0x395C, 0x0C},
+	{0x3A42, 0xD1},
+	{0x3A4C, 0x77},
+	{0x3AE0, 0x02},
+	{0x3AEC, 0x0C},
+	{0x3B00, 0x2E},
+	{0x3B06, 0x29},
+	{0x3B98, 0x25},
+	{0x3B99, 0x21},
+	{0x3B9B, 0x13},
+	{0x3B9C, 0x13},
+	{0x3B9D, 0x13},
+	{0x3B9E, 0x13},
+	{0x3BA1, 0x00},
+	{0x3BA2, 0x06},
+	{0x3BA3, 0x0B},
+	{0x3BA4, 0x10},
+	{0x3BA5, 0x14},
+	{0x3BA6, 0x18},
+	{0x3BA7, 0x1A},
+	{0x3BA8, 0x1A},
+	{0x3BA9, 0x1A},
+	{0x3BAC, 0xED},
+	{0x3BAD, 0x01},
+	{0x3BAE, 0xF6},
+	{0x3BAF, 0x02},
+	{0x3BB0, 0xA2},
+	{0x3BB1, 0x03},
+	{0x3BB2, 0xE0},
+	{0x3BB3, 0x03},
+	{0x3BB4, 0xE0},
+	{0x3BB5, 0x03},
+	{0x3BB6, 0xE0},
+	{0x3BB7, 0x03},
+	{0x3BB8, 0xE0},
+	{0x3BBA, 0xE0},
+	{0x3BBC, 0xDA},
+	{0x3BBE, 0x88},
+	{0x3BC0, 0x44},
+	{0x3BC2, 0x7B},
+	{0x3BC4, 0xA2},
+	{0x3BC8, 0xBD},
+	{0x3BCA, 0xBD},
+	{0x4004, 0x48},
+	{0x4005, 0x09},
+	{IMX415_REG_END, 0x00},
+};
+
+
+static __maybe_unused const struct imx415_reg imx415_linear_10bit_3864x2192_891M_regs[] = {
+	{0x3020, 0x00},
+	{0x3021, 0x00},
+	{0x3022, 0x00},
+	{0x3024, 0xCA},
+	{0x3025, 0x08},
+	{0x3028, 0x4C},
+	{0x3029, 0x04},
+	{0x302C, 0x00},
+	{0x302D, 0x00},
+	{0x3033, 0x05},
+	{0x3050, 0x08},
+	{0x3051, 0x00},
+	{0x3054, 0x19},
+	{0x3058, 0x3E},
+	{0x3060, 0x25},
+	{0x3064, 0x4a},
+	{0x30CF, 0x00},
+	{0x3118, 0xC0},
+	{0x3260, 0x01},
+	{0x400C, 0x00},
+	{0x4018, 0x7F},
+	{0x401A, 0x37},
+	{0x401C, 0x37},
+	{0x401E, 0xF7},
+	{0x401F, 0x00},
+	{0x4020, 0x3F},
+	{0x4022, 0x6F},
+	{0x4024, 0x3F},
+	{0x4026, 0x5F},
+	{0x4028, 0x2F},
+	{0x4074, 0x01},
+	{IMX415_REG_END, 0x00},
+};
+
+
 //模式结构体
 struct imx415_mode {
     u32 width; //图像尺寸
@@ -65,8 +194,11 @@ struct imx415_mode {
     u32 hts_def;   //一行总共占用的像素时钟周期数
     u32 vts_def;   //一帧总共占用的行周期数
 
+    const struct imx415_reg* global_reg_list; //所有模式共用的初始化寄存器
     const struct imx415_reg* reg_list;  //该模式对应的寄存器表
+
 };
+
 
 //定义一个模式
 struct imx415_mode imx415_modes[] = {
@@ -92,7 +224,9 @@ struct imx415_mode imx415_modes[] = {
         .hts_def =  0x044c * 4 * 2,  /* 8800 */
         .vts_def = 0x08ca,          /* 2250 */
 
-        .reg_list = NULL,
+        .global_reg_list = imx415_global_10bit_3864x2192_regs, //把寄存器表挂在模式上
+
+        .reg_list = imx415_linear_10bit_3864x2192_891M_regs,
     },
 
 }; 
@@ -296,7 +430,7 @@ static int imx415_reg_read(struct i2c_client* client, u16 reg, u8* value)
 }
 
 
-static int __maybe_unused imx415_reg_array_write(struct i2c_client* client, struct imx415_reg* regs)
+static int __maybe_unused imx415_reg_array_write(struct i2c_client* client, const struct imx415_reg* regs)
 {
     unsigned int index;
     int ret;
@@ -315,11 +449,117 @@ static int __maybe_unused imx415_reg_array_write(struct i2c_client* client, stru
     return 0;
 }
 
+static int imx415_start_streaming(struct my_imx415* imx415)
+{
+    const struct imx415_mode* mode = imx415->curr_mode;
+    int ret;
 
+    ret = imx415_reg_array_write(imx415->client,mode->global_reg_list); //首先写入公共寄存器初始化
+    if (ret) {
+        dev_err(imx415->device,
+                "failed to write global registers: %d\n",
+                ret);
+        return ret;
+    }
+    ret = imx415_reg_array_write(imx415->client, mode->reg_list);
+    if (ret) {
+        dev_err(imx415->device,
+                "failed to write registers: %d\n",
+                ret);
+        return ret;
+    }
+
+    //写 0x3000 = 0x00，进入 streaming
+    ret = imx415_reg_write(imx415->client, IMX415_REG_MODE_SELECT, IMX415_MODE_STREAMING);
+    if (ret) {
+        dev_err(imx415->device,
+                "failed to open streaming: %d\n",
+                ret);
+        return ret;
+    }
+    return 0;
+    
+}
+
+static int imx415_stop_streaming(struct my_imx415* imx415)
+{
+    int ret;
+    ret = imx415_reg_write(imx415->client, IMX415_REG_MODE_SELECT, IMX415_MODE_STANDBY);
+    if (ret) {
+        dev_err(imx415->device,
+                "failed to stop streaming: %d\n",
+                ret);
+        return ret;
+    }
+    
+    
+    return 0;
+
+}
+
+static int imx415_s_stream(struct v4l2_subdev *sd, int enable) //enable用来控制开关,1开0关
+{
+    int ret;
+    struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);
+
+    mutex_lock(&imx415->mutex);
+    if (enable != 0)
+    {
+        if (imx415->streaming)
+        {
+            printk("you have already open streaming\n");
+            mutex_unlock(&imx415->mutex);
+            return 0;
+        }
+        
+        ret = imx415_start_streaming(imx415);
+        if (ret)
+        {
+            dev_err(imx415->device,
+                "failed to open streaming: %d\n",
+                ret);
+            mutex_unlock(&imx415->mutex);
+
+            return ret;
+        }
+        imx415->streaming = 1;
+        mutex_unlock(&imx415->mutex);
+        return 0;
+    }
+    if (enable == 0)
+    {
+        if (!imx415->streaming)
+        {
+            printk("you have already close streaming\n");
+            mutex_unlock(&imx415->mutex);
+            return 0;
+        }
+        ret = imx415_stop_streaming(imx415);
+        if (ret)
+        {
+            dev_err(imx415->device,
+                "failed to stop streaming: %d\n",
+                ret);
+
+            mutex_unlock(&imx415->mutex);
+            
+            return ret;
+        }
+        imx415->streaming = 0;
+        mutex_unlock(&imx415->mutex);
+        return 0;
+    }
+    return 0;
+}
+
+static const struct v4l2_subdev_video_ops imx415_video_ops = {
+    .s_stream = imx415_s_stream,
+};
 
 
 static const struct v4l2_subdev_ops imx415_subdev_ops = {
     .pad = &imx415_pad_ops, //pad,
+    .video = &imx415_video_ops,
 };
 
 
@@ -327,7 +567,7 @@ static const struct v4l2_subdev_ops imx415_subdev_ops = {
 
 
 struct of_device_id of_device_id_imx415[] = {
-    {.compatible = "megumi,imx415"},
+    {.compatible = "megumi,imx415-megumi"},
     {}
 
 };
@@ -524,7 +764,7 @@ static int imx415_probe(struct i2c_client* client) {
     ret = imx415_check_sensor_communication(imx415);
     if (ret)
     {
-        return ret;
+        goto err_power_off;
     }
 
     v4l2_i2c_subdev_init(&imx415->sd, client, &imx415_subdev_ops);
@@ -552,7 +792,13 @@ static int imx415_probe(struct i2c_client* client) {
     }
     
 
-    dev_info(&client->dev, "IMX415 probe success\n");
+    dev_info(&client->dev,
+         "async: of_node=%pOF, sd_fwnode=%pfw, dev_fwnode=%pfw, same=%d, bound=%d\n",
+         client->dev.of_node,   //设备树节点路径
+         imx415->sd.fwnode,     //获取设备的fwnode 是Device Tree 节点,ACPI节点,Software Node的集合
+         dev_fwnode(&client->dev), //获取设备的firmware node
+         imx415->sd.fwnode == dev_fwnode(&client->dev),
+         imx415->sd.notifier != NULL); //异步配对管理,用来解决驱动加载顺序不确定的问题
 
 
     return 0;
@@ -592,7 +838,7 @@ static struct i2c_driver imx415_i2c_driver ={
     .probe_new = imx415_probe,
     .remove = imx415_remove,
     .driver = {
-        .name = "megumi,imx415", //驱动自身名
+        .name = "megumi,imx415-megumi", //驱动自身名
         .of_match_table = of_device_id_imx415,
     }
 };
