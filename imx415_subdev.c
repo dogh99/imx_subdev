@@ -7,12 +7,13 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/of_device.h>
-
+#include <linux/of.h>
 #include <media/media-entity.h>
 #include <media/v4l2-common.h>
 #include <media/v4l2-subdev.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
+#include <linux/rk-camera-module.h>
 
 #define IMX415_REG_END 0xffff
 #define IMX415_XVCLK_FREQ 37125000 //外部输入时钟频率
@@ -26,6 +27,23 @@
 #define IMX415_NUM_DATA_LANES    4   //四条数据lane
 #define IMX415_BITS_PER_SAMPLE   10     //每个像素10bit RAW10
 #define IMX415_LINK_FREQ         446000000LL  //表示MIPI DPHY的链路频率
+#define IMX415_NAME "imx415"
+
+//曝光控制部分
+#define IMX415_EXPOSURE_REG_L    0x3050
+#define IMX415_EXPOSURE_REG_M    0x3051
+#define IMX415_EXPOSURE_REG_H    0x3052
+
+#define IMX415_GAIN_REG_L        0x3090
+#define IMX415_GAIN_REG_H        0x3091
+
+#define IMX415_EXPOSURE_MIN      4
+#define IMX415_EXPOSURE_STEP     1
+
+#define IMX415_GAIN_MIN          0x00
+#define IMX415_GAIN_MAX          0xf0
+#define IMX415_GAIN_STEP         1
+#define IMX415_GAIN_DEFAULT      0x00
 
 //定义每秒可以传输多少个像素
 #define IMX415_PIXEL_RATE        \
@@ -49,6 +67,9 @@ struct my_imx415{
     struct v4l2_ctrl_handler ctrl_handler;  //控制项
     struct v4l2_ctrl *link_freq;          //链路频率
     struct v4l2_ctrl *pixel_rate;         //像素速率
+    struct v4l2_ctrl *exposure;
+    struct v4l2_ctrl *anal_gain;
+
 
     //硬件资源
     struct clk* xvclk;   //外部输入时钟
@@ -60,6 +81,11 @@ struct my_imx415{
 
     struct mutex mutex;
 
+    u32 module_index;
+    const char *module_facing;
+    const char *module_name;
+    const char *lens_name;
+
 };
 
 struct imx415_reg {    //寄存器表中的一项
@@ -68,42 +94,43 @@ struct imx415_reg {    //寄存器表中的一项
 };
 
 
-
-static int imx415_init_controls(struct my_imx415* imx415)
+static void imx415_get_module_info(struct my_imx415* imx415, struct rkmodule_inf* inf)
 {
-    struct v4l2_ctrl_handler* ctrl = &imx415->ctrl_handler;
-    int ret;
+    memset(inf, 0, sizeof(*inf));
 
-    ret = v4l2_ctrl_handler_init(ctrl, 2);
-    if (ret)
-    {
-        return ret;
-    }
+    strlcpy(inf->base.sensor,
+            IMX415_NAME,
+            sizeof(inf->base.sensor));
 
-    ctrl->lock = &imx415->mutex;
+    strlcpy(inf->base.module,
+            imx415->module_name,
+            sizeof(inf->base.module));
 
-    imx415->link_freq = v4l2_ctrl_new_int_menu(ctrl, NULL, 
-                                               V4L2_CID_LINK_FREQ, ARRAY_SIZE(imx415_link_freq_menu)-1, 
-                                               0, imx415_link_freq_menu);
-    
-
-    imx415->pixel_rate = v4l2_ctrl_new_std(ctrl, NULL,
-                                           V4L2_CID_PIXEL_RATE,
-                                           IMX415_PIXEL_RATE,
-                                           IMX415_PIXEL_RATE,
-                                           1,
-                                           IMX415_PIXEL_RATE);    
-
-    if (ctrl->error) {
-        ret = ctrl->error;
-        v4l2_ctrl_handler_free(ctrl);
-        return ret;
-    }
-
-    imx415->sd.ctrl_handler = ctrl;
-
-    return 0;
+    strlcpy(inf->base.lens,
+            imx415->lens_name,
+            sizeof(inf->base.lens));
 }
+
+
+static long imx415_ioctl(struct v4l2_subdev* sd, unsigned int cmd, void* arg)
+{
+    struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);
+
+    switch(cmd){
+        case RKMODULE_GET_MODULE_INFO:
+            imx415_get_module_info(imx415, (struct rkmodule_inf *)arg);
+            return 0;
+
+        default:
+            return -ENOIOCTLCMD;
+    }
+}
+
+static const struct v4l2_subdev_core_ops imx415_core_ops = {
+    .ioctl = imx415_ioctl,
+};
+
+
 
 /*
 真实寄存器表可以这样表达：
@@ -504,6 +531,119 @@ static int __maybe_unused imx415_reg_array_write(struct i2c_client* client, cons
     return 0;
 }
 
+
+static int imx415_set_ctrl(struct v4l2_ctrl* ctrl)
+{
+    struct my_imx415* imx415 = container_of(ctrl->handler, struct my_imx415, ctrl_handler);
+    u32 shr0;
+    int ret;
+
+    switch(ctrl->id)
+    {
+        case V4L2_CID_EXPOSURE:
+        /*
+         * ctrl->val表示曝光行数。
+         * 目前没有VBLANK控制，所以VTS固定使用当前模式值。
+         */
+        shr0 = imx415->curr_mode->vts_def - ctrl->val;
+
+        ret = imx415_reg_write(imx415->client,     //低8位
+                               IMX415_EXPOSURE_REG_L,
+                               shr0 & 0xff);
+        if (ret)
+            return ret;
+
+        ret = imx415_reg_write(imx415->client,    //中8位
+                               IMX415_EXPOSURE_REG_M,
+                               (shr0 >> 8) & 0xff);
+        if (ret)
+            return ret;
+
+        return imx415_reg_write(imx415->client,   //高8位
+                                IMX415_EXPOSURE_REG_H,
+                                (shr0 >> 16) & 0x0f);
+    
+    case V4L2_CID_ANALOGUE_GAIN:
+        ret = imx415_reg_write(imx415->client,
+                               IMX415_GAIN_REG_L,
+                               ctrl->val & 0xff);
+        if (ret)
+            return ret;
+
+        return imx415_reg_write(imx415->client,
+                                IMX415_GAIN_REG_H,
+                                (ctrl->val >> 8) & 0x07);
+
+    default:
+        return 0;
+    }
+}
+
+
+static const struct v4l2_ctrl_ops imx415_ctrl_ops = {
+    .s_ctrl = imx415_set_ctrl,
+};
+
+static int imx415_init_controls(struct my_imx415* imx415)
+{
+    struct v4l2_ctrl_handler* ctrl = &imx415->ctrl_handler;
+    const struct imx415_mode *mode = imx415->curr_mode;
+    u32 exposure_max;
+    int ret;
+
+    ret = v4l2_ctrl_handler_init(ctrl, 4); //第二个参数是控件数量
+    if (ret)
+    {
+        return ret;
+    }
+
+    ctrl->lock = &imx415->mutex; //将handler的锁指向imx415
+
+    imx415->link_freq = v4l2_ctrl_new_int_menu(ctrl, NULL, 
+                                               V4L2_CID_LINK_FREQ, ARRAY_SIZE(imx415_link_freq_menu)-1, 
+                                               0, imx415_link_freq_menu);
+    
+
+    imx415->pixel_rate = v4l2_ctrl_new_std(ctrl, NULL,   
+                                           V4L2_CID_PIXEL_RATE, 
+                                           IMX415_PIXEL_RATE,  
+                                           IMX415_PIXEL_RATE,  
+                                           1, 
+                                           IMX415_PIXEL_RATE);    
+
+    exposure_max = mode->vts_def - 8;
+
+    imx415->exposure =
+        v4l2_ctrl_new_std(ctrl, //创建并初始化一个标准的、非菜单类型的 V4L2 控件，并把它加入指定的 v4l2_ctrl_handler,
+                          &imx415_ctrl_ops, //回调函数表，为NULL表示不需要
+                          V4L2_CID_EXPOSURE, //控件类型
+                          IMX415_EXPOSURE_MIN, //最小值
+                          exposure_max, //最大值
+                          IMX415_EXPOSURE_STEP, //变化步长
+                          exposure_max); /*默认值*/
+
+    imx415->anal_gain =
+        v4l2_ctrl_new_std(ctrl,
+                          &imx415_ctrl_ops,
+                          V4L2_CID_ANALOGUE_GAIN,
+                          IMX415_GAIN_MIN,
+                          IMX415_GAIN_MAX,
+                          IMX415_GAIN_STEP,
+                          IMX415_GAIN_DEFAULT);
+
+
+    if (ctrl->error) {
+        ret = ctrl->error;
+        v4l2_ctrl_handler_free(ctrl);
+        return ret;
+    }
+
+    imx415->sd.ctrl_handler = ctrl;
+
+    return 0;
+}
+
+
 static int imx415_start_streaming(struct my_imx415* imx415)
 {
     const struct imx415_mode* mode = imx415->curr_mode;
@@ -522,6 +662,14 @@ static int imx415_start_streaming(struct my_imx415* imx415)
                 "failed to write registers: %d\n",
                 ret);
         return ret;
+    }
+
+    ret = __v4l2_ctrl_handler_setup(&imx415->ctrl_handler);  //遍历 v4l2_ctrl_handler 管理的控件，把这些控件当前保存的值通过 .s_ctrl() 回调重新写入硬件。带双下划线表示函数内部不帮你取得 handler 的互斥锁
+    if (ret) {
+        dev_err(imx415->device,
+            "failed to setup controls: %d\n",
+            ret);
+    return ret;
     }
 
     //写 0x3000 = 0x00，进入 streaming
@@ -615,6 +763,7 @@ static const struct v4l2_subdev_video_ops imx415_video_ops = {
 static const struct v4l2_subdev_ops imx415_subdev_ops = {
     .pad = &imx415_pad_ops, //pad,
     .video = &imx415_video_ops,
+    .core = &imx415_core_ops,
 };
 
 
@@ -790,6 +939,9 @@ static int imx415_probe(struct i2c_client* client) {
 初始化并注册V4L2 subdev*/
 
     struct my_imx415* imx415;
+    struct device* dev = &client->dev;
+    struct device_node* node = dev->of_node;
+    char facing[2] = {0};
     int ret;
     imx415 = devm_kzalloc(&client->dev, sizeof(struct my_imx415), GFP_KERNEL);
     if (!imx415)
@@ -800,6 +952,27 @@ static int imx415_probe(struct i2c_client* client) {
     imx415->client = client;
     imx415->device = &client->dev;
     imx415->curr_mode = &imx415_modes[0];
+
+    ret = of_property_read_u32(node,
+        RKMODULE_CAMERA_MODULE_INDEX,
+        &imx415->module_index);
+
+    ret |= of_property_read_string(node,
+        RKMODULE_CAMERA_MODULE_FACING,
+        &imx415->module_facing);
+
+    ret |= of_property_read_string(node,
+        RKMODULE_CAMERA_MODULE_NAME,
+        &imx415->module_name);
+
+    ret |= of_property_read_string(node,
+        RKMODULE_CAMERA_LENS_NAME,
+        &imx415->lens_name);
+
+    if (ret) {
+        dev_err(dev, "could not get module information: %d\n", ret);
+        return ret;
+    }
 
 
     ret = imx415_get_hw_resource(imx415);
@@ -823,6 +996,23 @@ static int imx415_probe(struct i2c_client* client) {
     }
 
     v4l2_i2c_subdev_init(&imx415->sd, client, &imx415_subdev_ops);
+
+    /*
+    * RKAIQ要求Sensor实体名称采用：
+    * m<编号>_<方向>_<sensor名称> <I2C设备名>
+    */
+    if(!strcmp(imx415->module_facing, "back"))
+    {
+        facing[0] = 'b';
+    }
+    else
+    {
+        facing[0] = 'f';
+    }
+    snprintf(imx415->sd.name, sizeof(imx415->sd.name), "m%02u_%s_%s %s",
+            imx415->module_index, facing, IMX415_NAME, dev_name(dev));
+
+
     ret = imx415_init_controls(imx415);
         if (ret) {
             dev_err(&client->dev,
