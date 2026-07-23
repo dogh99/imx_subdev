@@ -30,9 +30,9 @@
 #define IMX415_NAME "imx415"
 
 //曝光控制部分
-#define IMX415_EXPOSURE_REG_L    0x3050
-#define IMX415_EXPOSURE_REG_M    0x3051
-#define IMX415_EXPOSURE_REG_H    0x3052
+#define IMX415_SHR0_REG_L    0x3050
+#define IMX415_SHR0_REG_M    0x3051
+#define IMX415_SHR0_REG_H    0x3052
 
 #define IMX415_GAIN_REG_L        0x3090
 #define IMX415_GAIN_REG_H        0x3091
@@ -43,7 +43,21 @@
 #define IMX415_GAIN_MIN          0x00
 #define IMX415_GAIN_MAX          0xf0
 #define IMX415_GAIN_STEP         1
-#define IMX415_GAIN_DEFAULT      0x00
+#define IMX415_GAIN_DEFAULT      0x40
+
+#define IMX415_VTS_REG_L        0x3024
+#define IMX415_VTS_REG_M        0x3025
+#define IMX415_VTS_REG_H        0x3026
+#define IMX415_VTS_MAX          0x7fff
+
+
+//尺寸裁剪
+#define IMX415_CROP_WIDTH       3840
+#define IMX415_CROP_HEIGHT      2160
+#define IMX415_CROP_START(src, dst) \
+    ((((src) - (dst)) / 2 / 4) * 4)
+
+
 
 //定义每秒可以传输多少个像素
 #define IMX415_PIXEL_RATE        \
@@ -67,8 +81,12 @@ struct my_imx415{
     struct v4l2_ctrl_handler ctrl_handler;  //控制项
     struct v4l2_ctrl *link_freq;          //链路频率
     struct v4l2_ctrl *pixel_rate;         //像素速率
-    struct v4l2_ctrl *exposure;
-    struct v4l2_ctrl *anal_gain;
+    struct v4l2_ctrl *exposure;           //曝光时间   单位为行时间
+    struct v4l2_ctrl *anal_gain;          //模拟增益
+    struct v4l2_ctrl *hblank;             //横向消隐时间 单位为像素时钟个数
+    struct v4l2_ctrl *vblank;             //纵向消隐时间 单位为行时间  
+
+    u32 cur_vts;   //当前的VTS,即一帧的总行数   vts = 有效像素(纵向分辨率) + vblank(纵向消隐)
 
 
     //硬件资源
@@ -92,6 +110,9 @@ struct imx415_reg {    //寄存器表中的一项
     u16 address;
     u8 value;
 };
+
+
+
 
 
 static void imx415_get_module_info(struct my_imx415* imx415, struct rkmodule_inf* inf)
@@ -281,6 +302,31 @@ struct imx415_mode {
 
 };
 
+//对图像进行居中裁剪,裁剪到目标尺寸3840x2160
+static int imx415_get_selection(
+    struct v4l2_subdev* sd,
+    struct v4l2_subdev_pad_config *cfg,
+    struct v4l2_subdev_selection *sel
+)
+{
+    struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);
+    const struct imx415_mode *mode = imx415->curr_mode;
+
+    if (sel->pad != 0)
+        return -EINVAL;
+
+    if (sel->target != V4L2_SEL_TGT_CROP_BOUNDS)
+        return -EINVAL;
+
+    sel->r.left =
+        IMX415_CROP_START(mode->width, IMX415_CROP_WIDTH);
+    sel->r.top =
+        IMX415_CROP_START(mode->height, IMX415_CROP_HEIGHT);
+    sel->r.width = IMX415_CROP_WIDTH;
+    sel->r.height = IMX415_CROP_HEIGHT;
+
+    return 0;
+}
 
 //定义一个模式
 struct imx415_mode imx415_modes[] = {
@@ -421,12 +467,40 @@ static int imx415_set_fmt( //设置格式
     return 0;
 }
 
+static int imx415_enum_frame_interval(
+    struct v4l2_subdev *sd,
+    struct v4l2_subdev_pad_config *cfg,
+    struct v4l2_subdev_frame_interval_enum *fie)
+{
+    const struct imx415_mode *mode;
+
+    if (fie->pad != 0)
+        return -EINVAL;
+
+    if (fie->index >= ARRAY_SIZE(imx415_modes))
+        return -EINVAL;
+
+    mode = &imx415_modes[fie->index];
+
+    fie->code = mode->bus_fmt;
+    fie->width = mode->width;
+    fie->height = mode->height;
+    fie->interval = mode->max_fps;
+
+    /* 当前只有线性模式，无HDR */
+    fie->reserved[0] = 0;
+
+    return 0;
+}
+
 
 static const struct v4l2_subdev_pad_ops imx415_pad_ops = {
     .enum_mbus_code = imx415_enum_mbus_code,
     .enum_frame_size = imx415_enum_frame_size,
+    .enum_frame_interval = imx415_enum_frame_interval,
     .get_fmt = imx415_get_fmt,
     .set_fmt = imx415_set_fmt,
+    .get_selection = imx415_get_selection,
 };
 
 static int __maybe_unused imx415_reg_write(struct i2c_client* client, u16 reg, u8 value)
@@ -534,33 +608,45 @@ static int __maybe_unused imx415_reg_array_write(struct i2c_client* client, cons
 
 static int imx415_set_ctrl(struct v4l2_ctrl* ctrl)
 {
+    //ctrl-val是用户写入的新值
     struct my_imx415* imx415 = container_of(ctrl->handler, struct my_imx415, ctrl_handler);
-    u32 shr0;
+    u32 shr0;  //曝光开始的时间 SHR0 = VTS - 曝光行数(exposure)
+    s64 exposure_max;
+    u32 vts;
     int ret;
+
+    //改变VBLANK后,一帧的总行数会改变,因此最大曝光行数也需要改变
+    if(ctrl->id == V4L2_CID_VBLANK) {
+        exposure_max = imx415->curr_mode->height + ctrl->val - 8;
+
+
+        __v4l2_ctrl_modify_range(
+            imx415->exposure,
+            imx415->exposure->minimum,
+            exposure_max,
+            imx415->exposure->step,
+            imx415->exposure->default_value);
+    }
 
     switch(ctrl->id)
     {
         case V4L2_CID_EXPOSURE:
-        /*
-         * ctrl->val表示曝光行数。
-         * 目前没有VBLANK控制，所以VTS固定使用当前模式值。
-         */
-        shr0 = imx415->curr_mode->vts_def - ctrl->val;
-
+       
+        shr0 = imx415->cur_vts - ctrl->val;
         ret = imx415_reg_write(imx415->client,     //低8位
-                               IMX415_EXPOSURE_REG_L,
+                               IMX415_SHR0_REG_L,
                                shr0 & 0xff);
         if (ret)
             return ret;
 
         ret = imx415_reg_write(imx415->client,    //中8位
-                               IMX415_EXPOSURE_REG_M,
+                               IMX415_SHR0_REG_M,
                                (shr0 >> 8) & 0xff);
         if (ret)
             return ret;
 
         return imx415_reg_write(imx415->client,   //高8位
-                                IMX415_EXPOSURE_REG_H,
+                                IMX415_SHR0_REG_H,
                                 (shr0 >> 16) & 0x0f);
     
     case V4L2_CID_ANALOGUE_GAIN:
@@ -574,10 +660,32 @@ static int imx415_set_ctrl(struct v4l2_ctrl* ctrl)
                                 IMX415_GAIN_REG_H,
                                 (ctrl->val >> 8) & 0x07);
 
+    case V4L2_CID_VBLANK:
+        vts = imx415->curr_mode->height + ctrl->val;
+        imx415->cur_vts = vts;
+
+        ret = imx415_reg_write(imx415->client,
+                           IMX415_VTS_REG_L,
+                           vts & 0xff);
+        if (ret)
+            return ret;
+
+        ret = imx415_reg_write(imx415->client,
+                           IMX415_VTS_REG_M,
+                           (vts >> 8) & 0xff);
+        if (ret)
+            return ret;
+
+        return imx415_reg_write(imx415->client,
+                            IMX415_VTS_REG_H,
+                            (vts >> 16) & 0x0f);
+
     default:
         return 0;
     }
 }
+
+
 
 
 static const struct v4l2_ctrl_ops imx415_ctrl_ops = {
@@ -589,9 +697,11 @@ static int imx415_init_controls(struct my_imx415* imx415)
     struct v4l2_ctrl_handler* ctrl = &imx415->ctrl_handler;
     const struct imx415_mode *mode = imx415->curr_mode;
     u32 exposure_max;
+    u32 hblank;
+    u32 vblank;
     int ret;
 
-    ret = v4l2_ctrl_handler_init(ctrl, 4); //第二个参数是控件数量
+    ret = v4l2_ctrl_handler_init(ctrl, 6); //初始化一个ctrl_handler 第二个参数是控件数量,v4l2 ctrl的数量
     if (ret)
     {
         return ret;
@@ -613,6 +723,7 @@ static int imx415_init_controls(struct my_imx415* imx415)
 
     exposure_max = mode->vts_def - 8;
 
+
     imx415->exposure =
         v4l2_ctrl_new_std(ctrl, //创建并初始化一个标准的、非菜单类型的 V4L2 控件，并把它加入指定的 v4l2_ctrl_handler,
                           &imx415_ctrl_ops, //回调函数表，为NULL表示不需要
@@ -631,6 +742,28 @@ static int imx415_init_controls(struct my_imx415* imx415)
                           IMX415_GAIN_STEP,
                           IMX415_GAIN_DEFAULT);
 
+    hblank = mode->hts_def - mode->width;
+    imx415->hblank =
+                    v4l2_ctrl_new_std(ctrl,
+                                    NULL,
+                                    V4L2_CID_HBLANK,
+                                    hblank,
+                                    hblank,
+                                    1,
+                                    hblank);
+
+
+    vblank = mode->vts_def - mode->height;
+    imx415->vblank = 
+                    v4l2_ctrl_new_std(ctrl,
+                                    &imx415_ctrl_ops,
+                                    V4L2_CID_VBLANK,
+                                    vblank,
+                                    IMX415_VTS_MAX - mode->height,
+                                    1,
+                                    vblank);
+
+    imx415->cur_vts = mode->vts_def;
 
     if (ctrl->error) {
         ret = ctrl->error;
@@ -642,6 +775,14 @@ static int imx415_init_controls(struct my_imx415* imx415)
 
     return 0;
 }
+
+static int imx415_g_frame_interval(struct v4l2_subdev* sd, struct v4l2_subdev_frame_interval* fi)
+{
+    struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);
+    fi->interval = imx415->curr_mode->max_fps;
+    return 0;
+}
+
 
 
 static int imx415_start_streaming(struct my_imx415* imx415)
@@ -757,6 +898,7 @@ static int imx415_s_stream(struct v4l2_subdev *sd, int enable) //enable用来控
 
 static const struct v4l2_subdev_video_ops imx415_video_ops = {
     .s_stream = imx415_s_stream,
+    .g_frame_interval = imx415_g_frame_interval,
 };
 
 
