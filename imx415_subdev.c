@@ -14,6 +14,7 @@
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
 #include <linux/rk-camera-module.h>
+#include <linux/pm_runtime.h>
 
 #define IMX415_REG_END 0xffff
 #define IMX415_XVCLK_FREQ 37125000 //外部输入时钟频率
@@ -116,6 +117,7 @@ struct imx415_reg {    //寄存器表中的一项
 
 
 static void imx415_get_module_info(struct my_imx415* imx415, struct rkmodule_inf* inf)
+//给应用层的外部接口
 {
     memset(inf, 0, sizeof(*inf));
 
@@ -256,8 +258,8 @@ static __maybe_unused const struct imx415_reg imx415_linear_10bit_3864x2192_891M
 	{0x3022, 0x00},
 	{0x3024, 0xCA},
 	{0x3025, 0x08},
-	{0x3028, 0x4C},
-	{0x3029, 0x04},
+	{0x3028, 0x4C}, //HMAX的低8位
+	{0x3029, 0x04},  //HMAX的高8位
 	{0x302C, 0x00},
 	{0x302D, 0x00},
 	{0x3033, 0x05},
@@ -338,19 +340,17 @@ struct imx415_mode imx415_modes[] = {
          * Bayer顺序后面还需要结合实际画面确认。
          * 先沿用Rockchip BSP模式。
          */
-        .bus_fmt = MEDIA_BUS_FMT_SGBRG10_1X10,
+        .bus_fmt = MEDIA_BUS_FMT_SGBRG10_1X10, //pad之间传输的数据格式
 
         .max_fps = {
             .numerator = 10000,
             .denominator = 300000,
         },
 
-        /*
-         * HTS/VTS之后从官方模式表确认。
-         * 当前格式协商阶段暂时可以不使用。
-         */
-        .hts_def =  0x044c * 4 * 2,  /* 8800 */
-        .vts_def = 0x08ca,          /* 2250 */
+     
+        .hts_def =  0x044c * IMX415_NUM_DATA_LANES  * 2,  // 8800 HMAX x 4条lane x DDR双沿2  HMAX描述的是一行有多少个sensor内部时钟周期 hts_def描述的是一行有多少个像素时间    
+        //HTS = HMAX × PIXEL_RATE / HMAX_CLOCK
+        .vts_def = 0x08ca,          /* 2250 单位行*/
 
         .global_reg_list = imx415_global_10bit_3864x2192_regs, //把寄存器表挂在模式上
 
@@ -364,10 +364,10 @@ static int imx415_enum_mbus_code( //枚举media bus格式
                                 struct v4l2_subdev_pad_config* cfg,
                                 struct v4l2_subdev_mbus_code_enum* code)
 {
-    if (code->pad != 0)
+    if (code->pad != 0) //pad为端口编号,目前只注册了一个,所以不合法的直接返回错误
         return -EINVAL;
 
-    if (code->index != 0)
+    if (code->index != 0) //index为支持的总线格式
         return -EINVAL;
 
     code->code = imx415_modes[0].bus_fmt;
@@ -610,10 +610,15 @@ static int imx415_set_ctrl(struct v4l2_ctrl* ctrl)
 {
     //ctrl-val是用户写入的新值
     struct my_imx415* imx415 = container_of(ctrl->handler, struct my_imx415, ctrl_handler);
+    struct device* dev = imx415->device; 
     u32 shr0;  //曝光开始的时间 SHR0 = VTS - 曝光行数(exposure)
     s64 exposure_max;
     u32 vts;
-    int ret;
+    int ret = 0;
+
+    if (!pm_runtime_get_if_in_use(imx415->device)) //当设备在使用时,获得一个PM引用,成功返回1
+        return 0;
+    
 
     //改变VBLANK后,一帧的总行数会改变,因此最大曝光行数也需要改变
     if(ctrl->id == V4L2_CID_VBLANK) {
@@ -637,28 +642,30 @@ static int imx415_set_ctrl(struct v4l2_ctrl* ctrl)
                                IMX415_SHR0_REG_L,
                                shr0 & 0xff);
         if (ret)
-            return ret;
+            goto out;
 
         ret = imx415_reg_write(imx415->client,    //中8位
                                IMX415_SHR0_REG_M,
                                (shr0 >> 8) & 0xff);
         if (ret)
-            return ret;
+            goto out;
 
-        return imx415_reg_write(imx415->client,   //高8位
+        ret =imx415_reg_write(imx415->client,   //高8位
                                 IMX415_SHR0_REG_H,
                                 (shr0 >> 16) & 0x0f);
+        goto out;
     
     case V4L2_CID_ANALOGUE_GAIN:
         ret = imx415_reg_write(imx415->client,
                                IMX415_GAIN_REG_L,
                                ctrl->val & 0xff);
         if (ret)
-            return ret;
+            goto out;
 
-        return imx415_reg_write(imx415->client,
+        ret = imx415_reg_write(imx415->client,
                                 IMX415_GAIN_REG_H,
                                 (ctrl->val >> 8) & 0x07);
+        goto out;
 
     case V4L2_CID_VBLANK:
         vts = imx415->curr_mode->height + ctrl->val;
@@ -668,21 +675,25 @@ static int imx415_set_ctrl(struct v4l2_ctrl* ctrl)
                            IMX415_VTS_REG_L,
                            vts & 0xff);
         if (ret)
-            return ret;
+            goto out;
 
         ret = imx415_reg_write(imx415->client,
                            IMX415_VTS_REG_M,
                            (vts >> 8) & 0xff);
         if (ret)
-            return ret;
+            goto out;
 
-        return imx415_reg_write(imx415->client,
+        ret = imx415_reg_write(imx415->client,
                             IMX415_VTS_REG_H,
                             (vts >> 16) & 0x0f);
+        goto out;
 
     default:
-        return 0;
+        goto out;
     }
+out: 
+    pm_runtime_put(dev);
+    return ret;
 }
 
 
@@ -843,61 +854,56 @@ static int imx415_stop_streaming(struct my_imx415* imx415)
 
 static int imx415_s_stream(struct v4l2_subdev *sd, int enable) //enable用来控制开关,1开0关
 {
-    int ret;
+    int ret = 0;
     struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);
+    struct device* dev = imx415->device;
+    enable = !!enable;
 
-    mutex_lock(&imx415->mutex);
-    if (enable != 0)
-    {
-        if (imx415->streaming)
+    mutex_lock(&imx415->mutex); //上锁
+    if (enable == imx415->streaming) //现在就是已有的状态,不需要改变
+    {   
+        printk("already done\n");
+        goto unlock;
+    }
+    else{
+        if (enable)
         {
-            printk("you have already open streaming\n");
-            mutex_unlock(&imx415->mutex);
-            return 0;
+            ret = pm_runtime_resume_and_get(dev); //唤醒设备并持有一个使用引用,成功返回0
+            if (ret)
+            {
+                goto unlock;
+            }
+            ret = imx415_start_streaming(imx415);
+            if (ret)
+            {
+                pm_runtime_put(dev);
+                goto unlock;
+            }
+            imx415->streaming = true;
+        }
+        else{
+            ret = imx415_stop_streaming(imx415);
+            /*
+             * 即使standby寄存器写失败，也要释放PM引用。
+             * runtime suspend最终会物理断电。
+             */
+            imx415->streaming = false;
+            pm_runtime_put(dev);
         }
         
-        ret = imx415_start_streaming(imx415);
-        if (ret)
-        {
-            dev_err(imx415->device,
-                "failed to open streaming: %d\n",
-                ret);
-            mutex_unlock(&imx415->mutex);
-
-            return ret;
-        }
-        imx415->streaming = 1;
-        mutex_unlock(&imx415->mutex);
-        return 0;
     }
-    if (enable == 0)
-    {
-        if (!imx415->streaming)
-        {
-            printk("you have already close streaming\n");
-            mutex_unlock(&imx415->mutex);
-            return 0;
-        }
-        ret = imx415_stop_streaming(imx415);
-        if (ret)
-        {
-            dev_err(imx415->device,
-                "failed to stop streaming: %d\n",
-                ret);
+    
 
-            mutex_unlock(&imx415->mutex);
-            
-            return ret;
-        }
-        imx415->streaming = 0;
-        mutex_unlock(&imx415->mutex);
-        return 0;
-    }
-    return 0;
+    
+
+
+unlock:
+    mutex_unlock(&imx415->mutex);
+    return ret;
 }
 
 static const struct v4l2_subdev_video_ops imx415_video_ops = {
-    .s_stream = imx415_s_stream,
+    .s_stream = imx415_s_stream, //接口函数
     .g_frame_interval = imx415_g_frame_interval,
 };
 
@@ -921,6 +927,7 @@ struct of_device_id of_device_id_imx415[] = {
 
 
 static int imx415_get_hw_resource(struct my_imx415* imx415)
+//获取硬件资源
 {
     struct device* device = imx415->device;
     int ret;
@@ -1027,9 +1034,38 @@ static void imx415_power_off(struct my_imx415 *imx415) //下电函数
     if (imx415->power_gpio)
         gpiod_set_value_cansleep(imx415->power_gpio, 0);
 
-
-
 }
+
+
+static int __maybe_unused imx415_runtime_resume(struct device* dev)
+{
+    struct i2c_client* client = to_i2c_client(dev);
+    struct v4l2_subdev* sd = i2c_get_clientdata(client); 
+    struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);   //获取私有数据
+
+    return imx415_power_on(imx415); //转到上电函数
+    
+}
+
+
+static int __maybe_unused imx415_runtime_suspend(struct device* dev) //PM进入suspend状态并下电
+{
+    struct i2c_client* client = to_i2c_client(dev);
+    struct v4l2_subdev* sd = i2c_get_clientdata(client); 
+    struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);   //获取私有数据
+
+    imx415_power_off(imx415); //转到下电函数
+    return 0 ;
+}
+
+
+
+static const struct dev_pm_ops imx415_pm_ops = {
+    //SET_RUNTIME_PM_OPS(imx415_runtime_suspend, imx415_runtime_resume, NULL)
+    .runtime_resume = imx415_runtime_resume,
+    .runtime_suspend = imx415_runtime_suspend,
+};
+
 
 static int imx415_check_sensor_communication(struct my_imx415 *imx415)
 {
@@ -1183,6 +1219,10 @@ static int imx415_probe(struct i2c_client* client) {
             ret);
     goto err_cleanup_entity;
     }
+
+    pm_runtime_set_active(dev); //告诉PM CORE现在设备的实际硬件状态是Active,只是记录状态
+    pm_runtime_enable(dev);//正式启用这个设备的 Runtime PM 管理。
+    pm_runtime_idle(dev); //检查当前能否休眠
     
 
     dev_info(&client->dev,
@@ -1221,7 +1261,13 @@ static int imx415_remove(struct i2c_client* client) {
     v4l2_async_unregister_subdev(sd);
     media_entity_cleanup(&imx415->sd.entity);
     v4l2_ctrl_handler_free(&imx415->ctrl_handler);
-    imx415_power_off(imx415);
+
+    pm_runtime_disable(&client->dev); //关闭Runtime PM的机制,不再允许 PM Core 自动调用 runtime_suspend/runtime_resume,但仍然保存禁用前的状态记录
+
+    if (!pm_runtime_status_suspended(&client->dev)) //读取状态记录,不关心Runtime PM 当前是否启用
+    imx415_power_off(imx415); 
+
+    pm_runtime_set_suspended(&client->dev); //PM CORE 将设备标记为不可用状态
 
     mutex_destroy(&imx415->mutex);
 
@@ -1237,7 +1283,9 @@ static struct i2c_driver imx415_i2c_driver ={
     .driver = {
         .name = "megumi,imx415-megumi", //驱动自身名
         .of_match_table = of_device_id_imx415,
-    }
+        .pm = &imx415_pm_ops,
+    },
+    
 };
 
 static int imx415_init(void)

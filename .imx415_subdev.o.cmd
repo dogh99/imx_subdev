@@ -1311,6 +1311,7 @@ deps_/home/megumi/linux/rk3568/imx_subdev/imx415_subdev.o := \
   include/media/hevc-ctrls.h \
   include/uapi/linux/rk-camera-module.h \
   include/uapi/linux/rk-video-format.h \
+  include/linux/pm_runtime.h \
 
 /home/megumi/linux/rk3568/imx_subdev/imx415_subdev.o: $(deps_/home/megumi/linux/rk3568/imx_subdev/imx415_subdev.o)
 
