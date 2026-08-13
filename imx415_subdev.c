@@ -136,6 +136,7 @@ static void imx415_get_module_info(struct my_imx415* imx415, struct rkmodule_inf
 
 
 static long imx415_ioctl(struct v4l2_subdev* sd, unsigned int cmd, void* arg)
+//arg是用户传递的参数,可以是地址,可以是一个要设置的参数
 {
     struct my_imx415* imx415 = container_of(sd, struct my_imx415, sd);
 
